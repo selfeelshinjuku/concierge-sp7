@@ -1,6 +1,8 @@
 import { formatDuration, formatPrice, sumBy, badgeClass } from './utils.js';
 import { pickRecommendedCourses, pickRecommendedOptions } from './recommendation.js';
 import { APP_CONFIG } from './config.js';
+import { buildItems, ngPairKey } from './master-adapter.js';
+import { FEATURE_EXTRA_TAGS } from './matching.js';
 
 const AGE_GROUPS = [
   { id: 'u19', label: '〜19', age: 19 },
@@ -11,7 +13,16 @@ const AGE_GROUPS = [
   { id: '60plus', label: '60〜', age: 65 },
 ];
 
-const STEPS = ['intro', 'gender', 'age', 'symptoms', 'courses', 'duration', 'combination', 'options', 'confirm'];
+const STATUS_OPTIONS = [
+  { id: 'はじめて', desc: 'はじめてのご利用の方。初回価格があるコースは初回価格でご案内します。' },
+  { id: '2回目', desc: '2回目のご利用の方。' },
+  { id: '3回目以上', desc: '3回目以上のご利用の方。' },
+];
+
+const MAX_SYMPTOMS = 4;
+const MIN_SYMPTOMS = 2;
+
+const STEPS = ['intro', 'gender', 'age', 'status', 'symptoms', 'courses', 'duration', 'combination', 'options', 'confirm'];
 const BADGE_ORDER = { NEW: 1, '人気No.1': 2, 'リピNo.1': 3, 'おすすめ': 4, '限定': 5 };
 
 const state = {
@@ -19,10 +30,11 @@ const state = {
   symptoms: [],
   user: {
     gender: null,
-    age: 35,
-    ageGroup: '30s',
-    ageLabel: '30〜39',
+    age: null,
+    ageGroup: null,
+    ageLabel: '',
   },
+  status: null,
   selectedCourseBases: [],
   selectedCourses: [],
   selectedOptions: [],
@@ -30,6 +42,7 @@ const state = {
     symptoms: [],
     courses: [],
     options: [],
+    ngPairKeys: new Set(),
     messages: null,
   },
 };
@@ -56,18 +69,36 @@ async function loadJSON(path) {
   return response.json();
 }
 
+async function loadMaster() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), APP_CONFIG.masterFetchTimeoutMs);
+  try {
+    const response = await fetch(APP_CONFIG.masterUrl, { cache: 'no-store', signal: controller.signal });
+    if (!response.ok) throw new Error(`master fetch failed: ${response.status}`);
+    const data = await response.json();
+    if (!data || !Array.isArray(data.courses)) throw new Error('master data invalid');
+    return data;
+  } catch (error) {
+    console.warn('マスター取得に失敗したため、同梱データへフォールバックします', error);
+    return loadJSON(APP_CONFIG.masterFallbackUrl);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function bootstrap() {
-  const [symptoms, courses, options, messages] = await Promise.all([
-    loadJSON('./data/symptoms.json'),
-    loadJSON('./data/courses.json'),
-    loadJSON('./data/options.json'),
-    loadJSON('./data/scenario_messages.json'),
+  const [symptoms, messages, master] = await Promise.all([
+    loadJSON('./assets/data/symptoms.json'),
+    loadJSON('./assets/data/scenario_messages.json'),
+    loadMaster(),
   ]);
 
+  const items = buildItems(master);
   state.data = {
     symptoms: symptoms.symptoms || [],
-    courses: courses.courses || [],
-    options: options.options || [],
+    courses: items.courses,
+    options: items.options,
+    ngPairKeys: items.ngPairKeys,
     messages,
   };
 
@@ -90,13 +121,7 @@ function goBack() {
     return;
   }
 
-  if (state.step === 'courses') {
-    state.selectedCourseBases = [];
-    state.selectedCourses = [];
-    state.selectedOptions = [];
-  }
-
-  if (state.step === 'symptoms') {
+  if (state.step === 'courses' || state.step === 'symptoms') {
     state.selectedCourseBases = [];
     state.selectedCourses = [];
     state.selectedOptions = [];
@@ -110,10 +135,11 @@ function resetAll() {
   state.symptoms = [];
   state.user = {
     gender: null,
-    age: 35,
-    ageGroup: '30s',
-    ageLabel: '30〜39',
+    age: null,
+    ageGroup: null,
+    ageLabel: '',
   };
+  state.status = null;
   state.selectedCourseBases = [];
   state.selectedCourses = [];
   state.selectedOptions = [];
@@ -169,6 +195,12 @@ function renderStep() {
     return;
   }
 
+  if (state.step === 'status') {
+    elements.stepMessage.innerHTML = `<p>${messages.statusPrompt || 'ご利用ははじめてですか？'}</p>`;
+    renderStatus();
+    return;
+  }
+
   if (state.step === 'symptoms') {
     elements.stepMessage.innerHTML = (messages.symptomPrompt || ['今のお悩みや症状に近いものを選んでください。'])
       .map(line => `<p>${line}</p>`)
@@ -202,7 +234,7 @@ function renderStep() {
   }
 
   if (state.step === 'confirm') {
-    elements.stepMessage.innerHTML = `<p>${messages.finalConfirm || 'ありがとうございます。最終確認です。'}</p><p>${messages.formGuide || '予約内容をコピーしてフォームへ進めます。'}</p>`;
+    elements.stepMessage.innerHTML = `<p>${messages.finalConfirm || 'ありがとうございます。最終確認です。'}</p><p>${messages.formGuide || '内容をご確認のうえ、予約ページへ進んでください。'}</p>`;
     renderConfirm();
   }
 }
@@ -256,7 +288,7 @@ function renderAge() {
     <p class="step-subtitle">〜19、20〜29、30〜39、40〜49、50〜59、60〜 の中からお選びください。</p>
     <div class="choice-grid" id="ageGrid"></div>
     <div class="inline-actions">
-      <button class="inline-button primary" id="ageNextButton">症状を選ぶ</button>
+      <button class="inline-button primary" id="ageNextButton">次へ進む</button>
     </div>
   `;
 
@@ -282,14 +314,65 @@ function renderAge() {
     grid.appendChild(card);
   });
 
-  document.getElementById('ageNextButton').addEventListener('click', () => goToStep('symptoms'));
+  document.getElementById('ageNextButton').addEventListener('click', () => {
+    if (!state.user.ageGroup) {
+      alert('年代を選択してください。');
+      return;
+    }
+    goToStep('status');
+  });
+}
+
+function renderStatus() {
+  elements.stepPanel.innerHTML = `
+    <h2 class="step-title">ご利用について</h2>
+    <p class="step-subtitle">はじめての方は、初回価格のあるコースを初回価格でご案内します。</p>
+    <div class="choice-grid" id="statusGrid"></div>
+    <div class="inline-actions">
+      <button class="inline-button primary" id="statusNextButton">症状を選ぶ</button>
+    </div>
+  `;
+
+  const grid = document.getElementById('statusGrid');
+  STATUS_OPTIONS.forEach(option => {
+    const isActive = state.status === option.id;
+    const card = createChoiceCard({
+      title: option.id,
+      meta: '',
+      desc: option.desc,
+      note: isActive ? '選択中' : '',
+      badges: [],
+      active: isActive,
+    });
+
+    card.addEventListener('click', () => {
+      const changed = state.status !== option.id;
+      state.status = option.id;
+      if (changed) {
+        // 初回価格の適用が変わるため、選択済みコースの価格を付け直す
+        syncSelectedCourses();
+        updateSummary();
+      }
+      renderStep();
+    });
+
+    grid.appendChild(card);
+  });
+
+  document.getElementById('statusNextButton').addEventListener('click', () => {
+    if (!state.status) {
+      alert('ご利用の回数を選択してください。');
+      return;
+    }
+    goToStep('symptoms');
+  });
 }
 
 function renderSymptoms() {
   const visibleSymptoms = getVisibleSymptoms();
   elements.stepPanel.innerHTML = `
     <h2 class="step-title">症状を選択</h2>
-    <p class="step-subtitle">${state.user.gender === 'male' ? '男性向けの症状項目' : '女性向けの症状項目'}を表示しています。特に近いものを2〜4個ほど選ぶと、提案がより絞りやすくなります。</p>
+    <p class="step-subtitle">${state.user.gender === 'male' ? '男性向けの症状項目' : '女性向けの症状項目'}を表示しています。特に近いものを${MIN_SYMPTOMS}〜${MAX_SYMPTOMS}個選んでください。</p>
     <div class="choice-grid" id="symptomGrid"></div>
     <div class="inline-actions">
       <button class="inline-button primary" id="symptomNextButton">おすすめコースを見る</button>
@@ -310,6 +393,10 @@ function renderSymptoms() {
     });
 
     card.addEventListener('click', () => {
+      if (!isActive && state.symptoms.length >= MAX_SYMPTOMS) {
+        alert(`症状は${MAX_SYMPTOMS}つまで選べます。`);
+        return;
+      }
       state.symptoms = isActive
         ? state.symptoms.filter(id => id !== symptom.id)
         : [...state.symptoms, symptom.id];
@@ -320,8 +407,8 @@ function renderSymptoms() {
   });
 
   document.getElementById('symptomNextButton').addEventListener('click', () => {
-    if (!state.symptoms.length) {
-      alert('お悩みの症状を1つ以上選択してください。');
+    if (state.symptoms.length < MIN_SYMPTOMS) {
+      alert(`お悩みの症状を${MIN_SYMPTOMS}つ以上選択してください。`);
       return;
     }
     state.selectedCourseBases = [];
@@ -478,14 +565,16 @@ function renderDuration() {
     const grid = section.querySelector(`#durationGrid-${course.id}`);
 
     pricingOptions.forEach((pricing, index) => {
-      const isActive = Number(selectedCourse.durationMinutes) === Number(pricing.durationMinutes) && Number(selectedCourse.price) === Number(pricing.price);
+      const isActive = Number(selectedCourse.selectedPricing?.masterIndex) === Number(pricing.masterIndex);
       const pricingGuide = getPricingGuide(course, pricingOptions, index);
+      const displayPrice = effectivePrice(pricing.price, pricing.firstPrice);
+      const isFirstPrice = displayPrice !== Number(pricing.price || 0);
       const card = createChoiceCard({
-        title: `${formatDuration(pricing.durationMinutes)} / ${formatPrice(pricing.price)}`,
+        title: `${formatDuration(pricing.durationMinutes)} / ${formatPrice(displayPrice)}`,
         meta: pricingGuide.label ? `${course.name} / ${pricingGuide.label}` : course.name,
-        desc: pricingGuide.description,
-        note: isActive ? '選択中' : (pricingGuide.recommended ? 'おすすめ' : ''),
-        badges: course.badges || [],
+        desc: pricing.note || pricingGuide.description,
+        note: isActive ? '選択中' : isFirstPrice ? '初回価格' : pricingGuide.recommended ? 'おすすめ' : '',
+        badges: [],
         active: isActive,
       });
 
@@ -579,7 +668,7 @@ function renderCombination() {
 
   elements.stepPanel.innerHTML = `
     <h2 class="step-title">カスタマイズのご提案</h2>
-    <p class="step-subtitle">今選ばれているコースで足りない部分を補いやすい追加コース・オプションを優先してご案内します。</p>
+    <p class="step-subtitle">今選ばれているコースで足りない部分を補いやすい追加コース・オプションを優先してご案内します。オプションは、選択中のコースに追加できるものだけを表示しています。</p>
     <div class="selected-course-box current-course-highlight">
       <strong>現在のコース</strong>
       <div class="current-course-text">${selectedCourseSummary}</div>
@@ -622,7 +711,7 @@ function renderOptions() {
 
   elements.stepPanel.innerHTML = `
     <h2 class="step-title">おすすめオプション</h2>
-    <p class="step-subtitle">選択中のコースに対応し、今の症状との相性が高いものを優先表示しています。複数選択できます。</p>
+    <p class="step-subtitle">選択中のコースに追加できて、今の症状との相性が高いものを優先表示しています。複数選択できます。</p>
     <div class="choice-grid" id="optionGrid"></div>
     <div class="inline-actions">
       <button class="inline-button primary" id="optionNextButton">最終確認へ進む</button>
@@ -639,7 +728,7 @@ function renderOptions() {
         title: option.name,
         meta: getOptionMetaText(option),
         desc: option.description,
-        note: active ? '選択中' : (option._comboReason || option.conciergePitch || option.notes || ''),
+        note: active ? '選択中' : buildOptionReason(option),
         badges: option.badges || [],
         active,
       });
@@ -668,8 +757,9 @@ function renderConfirm() {
     ? state.selectedOptions.map(option => `<li>オプション: ${option.name}（${getOptionMetaText(option)}）</li>`).join('')
     : '<li>オプション: なし</li>';
 
-  const totalMinutes = sumBy(state.selectedCourses, 'durationMinutes');
-  const totalPrice = sumBy(state.selectedCourses, 'price') + sumBy(state.selectedOptions, 'price');
+  const totalMinutes = getTotalMinutes();
+  const totalPrice = getTotalPrice();
+  const handoffUrl = buildHandoffUrl();
 
   elements.stepPanel.innerHTML = `
     <h2 class="step-title">最終確認</h2>
@@ -678,6 +768,7 @@ function renderConfirm() {
       <ul>
         <li>性別: ${getGenderLabel()}</li>
         <li>年代: ${state.user.ageLabel}</li>
+        <li>ご利用: ${state.status || '未選択'}</li>
         <li>症状: ${getSelectedSymptomLabels().join('、')}</li>
         ${courseLines}
         ${optionLines}
@@ -685,21 +776,40 @@ function renderConfirm() {
         <li>合計金額: ${formatPrice(totalPrice)}</li>
       </ul>
     </div>
-    <p class="notice">内容をコピーして、予約フォームへ進みます。</p>
+    <p class="notice">ボタンを押すと予約ページへ進みます。選んだ内容はそのまま引き継がれます。</p>
     <div class="inline-actions">
-      <button class="inline-button primary" id="copyReservationButton">予約内容をコピーしてフォームへ ＞</button>
+      <button class="inline-button primary" id="goReserveButton">この内容で予約へ進む ＞</button>
     </div>
+    <p class="compact-meta">ボタンで進めない場合は<a href="${handoffUrl}">こちら</a>からお進みください。</p>
   `;
 
-  document.getElementById('copyReservationButton').addEventListener('click', async () => {
-    const reservationText = buildReservationText();
-    try {
-      await navigator.clipboard.writeText(reservationText);
-      window.open(APP_CONFIG.reservationFormUrl, '_blank', 'noopener');
-    } catch (error) {
-      alert(`コピーに失敗しました。\n\n${reservationText}`);
-    }
+  document.getElementById('goReserveButton').addEventListener('click', () => {
+    window.location.href = handoffUrl;
   });
+}
+
+// yoyaku2 への引き継ぎURL
+// 例: https://selfeelshinjuku.github.io/yoyaku2/?g=男性&st=はじめて&age=35&c=C01:1,C07:0&o=O01,O04
+// c のバリアント番号はマスター配列のインデックス（0始まり）
+function buildHandoffUrl() {
+  const params = new URLSearchParams();
+  params.set('g', state.user.gender === 'female' ? '女性' : '男性');
+  if (state.status) params.set('st', state.status);
+  if (state.user.age) params.set('age', String(state.user.age));
+  const courseParam = state.selectedCourses
+    .map(course => {
+      const masterIndex = course.selectedPricing?.masterIndex;
+      const fallbackIndex = (course.pricingOptions || []).findIndex(
+        pricing => Number(pricing.durationMinutes) === Number(course.durationMinutes)
+      );
+      return `${course.id}:${typeof masterIndex === 'number' ? masterIndex : Math.max(fallbackIndex, 0)}`;
+    })
+    .join(',');
+  if (courseParam) params.set('c', courseParam);
+  if (state.selectedOptions.length) {
+    params.set('o', state.selectedOptions.map(option => option.id).join(','));
+  }
+  return `${APP_CONFIG.yoyaku2Url}?${params.toString()}`;
 }
 
 function createChoiceCard({ title, meta, desc, note = '', badges = [], active = false }) {
@@ -724,6 +834,10 @@ function createChoiceCard({ title, meta, desc, note = '', badges = [], active = 
   return node;
 }
 
+function isNgWithSelected(courseId) {
+  return state.selectedCourseBases.some(course => state.data.ngPairKeys.has(ngPairKey(course.id, courseId)));
+}
+
 function toggleCourseSelection(course, forceAdd = false) {
   const selectedIds = getSelectedCourseIds();
   const alreadySelected = selectedIds.includes(course.id);
@@ -733,6 +847,10 @@ function toggleCourseSelection(course, forceAdd = false) {
   } else if (!alreadySelected) {
     if (state.selectedCourseBases.length >= 2) {
       alert('コースは最大2つまで選択できます。');
+      return;
+    }
+    if (isNgWithSelected(course.id)) {
+      alert('この2つのコースは組み合わせできません。別のコースをお選びください。');
       return;
     }
     state.selectedCourseBases = [...state.selectedCourseBases, course];
@@ -807,18 +925,27 @@ function getSelectedCourseById(courseId) {
   return state.selectedCourses.find(course => course.id === courseId) || null;
 }
 
+function isFirstTime() {
+  return state.status === 'はじめて';
+}
+
+function effectivePrice(price, firstPrice) {
+  if (isFirstTime() && Number(firstPrice || 0) > 0) return Number(firstPrice);
+  return Number(price || 0);
+}
+
 function getSortedPricingOptions(course) {
   const pricingOptions = course.pricingOptions?.length
     ? [...course.pricingOptions]
-    : [{ durationMinutes: course.durationMinutes, price: course.price }];
+    : [{ durationMinutes: course.durationMinutes, price: course.price, firstPrice: 0, masterIndex: 0 }];
   return pricingOptions.sort((a, b) => Number(a.durationMinutes) - Number(b.durationMinutes));
 }
 
 function getRecommendedPricingIndex(course, pricingOptions) {
-  const explicitIndex = Number(course?.defaultPricingIndex);
-  if (Number.isInteger(explicitIndex) && explicitIndex >= 0 && explicitIndex < pricingOptions.length) {
-    return explicitIndex;
-  }
+  const byMasterIndex = pricingOptions.findIndex(
+    pricing => Number(pricing.masterIndex) === Number(course.defaultPricingIndex)
+  );
+  if (byMasterIndex >= 0) return byMasterIndex;
 
   if (pricingOptions.length <= 1) return 0;
   if (pricingOptions.length === 2) return 1;
@@ -919,6 +1046,8 @@ function getDefaultPricing(course) {
   return pricingOptions[getRecommendedPricingIndex(course, pricingOptions)] || {
     durationMinutes: course.durationMinutes,
     price: course.price,
+    firstPrice: 0,
+    masterIndex: 0,
   };
 }
 
@@ -927,7 +1056,7 @@ function applyCoursePricing(course, pricing) {
   return {
     ...course,
     durationMinutes: Number(pricing?.durationMinutes || course.durationMinutes || 0),
-    price: Number(pricing?.price || course.price || 0),
+    price: effectivePrice(pricing?.price ?? course.price, pricing?.firstPrice ?? 0),
     selectedPricing: pricing || null,
   };
 }
@@ -958,23 +1087,43 @@ function buildCourseReason(course) {
   return course.conciergePitch || '年代・性別・相性を踏まえてご提案しています。';
 }
 
+function buildOptionReason(option) {
+  // 選択中コースとの対象可否は表示時点で保証済み。ここでは症状との合致理由を優先して出す
+  const matchedLabels = state.symptoms
+    .map(id => ({ id, score: Number(option.symptomWeights?.[id] || 0) }))
+    .filter(entry => entry.score >= 8)
+    .sort((a, b) => b.score - a.score)
+    .map(entry => getSymptomLabelById(entry.id))
+    .slice(0, 2);
+
+  if (matchedLabels.length) {
+    return `${matchedLabels.join('・')}に合わせやすいオプションです。`;
+  }
+
+  return option._comboReason || option.conciergePitch || option.notes || '';
+}
+
 function getCourseMetaText(course) {
   const pricingOptions = course.pricingOptions || [];
   if (!pricingOptions.length) return `${formatDuration(course.durationMinutes)} / ${formatPrice(course.price)}`;
   if (pricingOptions.length === 1) {
-    return `${formatDuration(pricingOptions[0].durationMinutes)} / ${formatPrice(pricingOptions[0].price)}`;
+    return `${formatDuration(pricingOptions[0].durationMinutes)} / ${formatPrice(effectivePrice(pricingOptions[0].price, pricingOptions[0].firstPrice))}`;
   }
   const sorted = [...pricingOptions].sort((a, b) => a.durationMinutes - b.durationMinutes);
   const min = sorted[0];
   const max = sorted[sorted.length - 1];
-  return `${formatDuration(min.durationMinutes)}〜${formatDuration(max.durationMinutes)} / ${formatPrice(min.price)}〜${formatPrice(max.price)}`;
+  return `${formatDuration(min.durationMinutes)}〜${formatDuration(max.durationMinutes)} / ${formatPrice(effectivePrice(min.price, min.firstPrice))}〜${formatPrice(effectivePrice(max.price, max.firstPrice))}`;
 }
 
 function getOptionMetaText(option) {
-  const withinText = option.withinCourseMinutes
-    ? `コース内${option.withinCourseMinutes}分`
-    : 'コース時間内対応';
-  return `${withinText} / +${formatPrice(option.price)}`;
+  const timeText = Number(option.addedMinutes || 0) > 0
+    ? `+${option.addedMinutes}分`
+    : Number(option.withinCourseMinutes || 0) > 0
+      ? `コース内${option.withinCourseMinutes}分`
+      : 'コース時間内対応';
+  const price = effectivePrice(option.price, option.firstPrice);
+  const firstNote = price !== Number(option.price || 0) ? '（初回価格）' : '';
+  return `${timeText} / +${formatPrice(price)}${firstNote}`;
 }
 
 const SYMPTOM_NEED_TAGS = {
@@ -1034,7 +1183,6 @@ function getItemFeatureTags(item) {
   const category = item.category || '';
   const bodyParts = item.bodyParts || [];
   const techniques = item.techniques || [];
-  const id = item.id || '';
 
   if (category === 'body') tags.add('full_body');
   if (category === 'recovery') {
@@ -1101,48 +1249,17 @@ function getItemFeatureTags(item) {
     }
     if (technique === '脱毛') tags.add('hair_removal');
     if (technique === 'アート' || technique === 'クラフト') tags.add('mind');
+    if (technique === 'スクラブ') tags.add('skin_texture');
+    if (technique === 'リンパ') tags.add('circulation');
+    if (technique === 'ヘッド') {
+      tags.add('head');
+      tags.add('eye_care');
+      tags.add('sleep');
+      tags.add('head_relax');
+    }
   });
 
-  if (id.includes('boost') || id.includes('energy')) {
-    tags.add('vitality');
-    tags.add('groin');
-  }
-  if (id.includes('recovery')) {
-    tags.add('vitality');
-    tags.add('sleep');
-  }
-  if (id.includes('sixpad')) {
-    tags.add('slimming');
-    tags.add('metabolism');
-    tags.add('vitality');
-  }
-  if (id.includes('head')) {
-    tags.add('head');
-    tags.add('eye_care');
-    tags.add('sleep');
-    tags.add('head_relax');
-  }
-  if (id.includes('facial')) {
-    tags.add('face');
-    tags.add('eye_care');
-  }
-  if (id === 'facial_basic_m' || id === 'cinderella_facial' || id === 'petit_facial_m') {
-    tags.add('skin_texture');
-  }
-  if (['facial_special_m', 'facial_royal_m', 'mdna_facial', 'mdna_cinderella', 'little_cinderella'].includes(id)) {
-    tags.add('antiaging');
-  }
-  if (id === 'vio_aroma') tags.add('hair_removal');
-  if (['hot_reflexology', 'ultrasonic_leg_care', 'reflexology_m', 'reflexology_f'].includes(id)) {
-    tags.add('legs');
-    tags.add('circulation');
-  }
-  if (id.includes('scrub') || id.includes('pack')) tags.add('skin_texture');
-  if (id.includes('reiki')) {
-    tags.add('sleep');
-    tags.add('mind');
-  }
-  if (id.includes('chiropractic')) tags.add('alignment');
+  (FEATURE_EXTRA_TAGS[item.id] || []).forEach(tag => tags.add(tag));
 
   state.symptoms.forEach(symptomId => {
     const weight = Number(item?.symptomWeights?.[symptomId] || 0);
@@ -1197,6 +1314,7 @@ function getComplementaryCourseSuggestions(baseCourse, limit = 2) {
   const missingSymptomIds = getMissingSymptomIds([baseCourse]);
   const rankedCourses = pickRecommendedCourses(state.data.courses, state.user, state.symptoms)
     .filter(course => course.id !== baseCourse.id)
+    .filter(course => !state.data.ngPairKeys.has(ngPairKey(baseCourse.id, course.id)))
     .map(course => {
       const candidateTags = new Set(getItemFeatureTags(course));
       const newTags = [...candidateTags].filter(tag => !baseTags.has(tag));
@@ -1284,6 +1402,9 @@ function getReplacementCourseSuggestion(currentCourse) {
   return candidate;
 }
 
+const HEAD_OPTION_ID_LIST = ['O01', 'O04', 'O05', 'O18', 'O19'];
+const SIXPAD_OPTION_ID_LIST = ['O02', 'O03', 'O16', 'O17'];
+
 function getComplementaryOptionSuggestions(selectedCourseIds = getSelectedCourseIds(), limit = 3) {
   const selectedCourses = state.selectedCourseBases;
   const selectedTags = new Set(selectedCourses.flatMap(course => getItemFeatureTags(course)));
@@ -1299,11 +1420,11 @@ function getComplementaryOptionSuggestions(selectedCourseIds = getSelectedCourse
         + newTags.length * 16
         - optionTags.filter(tag => selectedTags.has(tag)).length * 3;
 
-      if (state.symptoms.includes('vitality_recovery') && option.id === 'mens_energy') score += 80;
-      if (state.symptoms.includes('vitality_recovery') && option.id.includes('sixpad')) score += 45;
-      if (state.symptoms.includes('eye_strain') && option.id.includes('head')) score += 70;
-      if ((state.symptoms.includes('rough_skin') || state.symptoms.includes('beauty_care')) && option.id.includes('facial')) score += 55;
-      if ((state.symptoms.includes('leg_swelling') || state.symptoms.includes('cold_poor_circulation')) && ['hot_reflexology', 'ultrasonic_leg_care'].includes(option.id)) score += 60;
+      if (state.symptoms.includes('vitality_recovery') && option.id === 'O06') score += 80;
+      if (state.symptoms.includes('vitality_recovery') && SIXPAD_OPTION_ID_LIST.includes(option.id)) score += 45;
+      if (state.symptoms.includes('eye_strain') && HEAD_OPTION_ID_LIST.includes(option.id)) score += 70;
+      if ((state.symptoms.includes('rough_skin') || state.symptoms.includes('beauty_care')) && option.id === 'O07') score += 55;
+      if ((state.symptoms.includes('leg_swelling') || state.symptoms.includes('cold_poor_circulation')) && ['O20', 'O21'].includes(option.id)) score += 60;
 
       const matchedLabels = matchedMissingSymptomIds.map(getSymptomLabelById).slice(0, 2);
       const featureText = describeFeatureGain(newTags);
@@ -1350,6 +1471,10 @@ function addCourseFromCombination(courseId) {
     alert('コースは最大2つまで選択できます。');
     return;
   }
+  if (isNgWithSelected(courseId)) {
+    alert('この2つのコースは組み合わせできません。別のコースをお選びください。');
+    return;
+  }
   state.selectedCourseBases = [...state.selectedCourseBases, course];
   syncSelectedCourses();
   syncSelectedOptions();
@@ -1379,27 +1504,18 @@ function getGenderLabel() {
   return state.user.gender === 'female' ? '女性' : '男性';
 }
 
-function buildReservationText() {
-  return [
-    '【予約希望内容】',
-    `性別: ${getGenderLabel()}`,
-    `年代: ${state.user.ageLabel}`,
-    `症状: ${getSelectedSymptomLabels().join('、')}`,
-    ...state.selectedCourses.map(course => `コース: ${course.name}（${formatDuration(course.durationMinutes)} / ${formatPrice(course.price)}）`),
-    ...(state.selectedOptions.length
-      ? state.selectedOptions.map(option => `オプション: ${option.name}（${getOptionMetaText(option)}）`)
-      : ['オプション: なし']),
-    `合計時間: ${elements.totalDuration.textContent}`,
-    `合計金額: ${elements.totalPrice.textContent}`,
-  ].join('\n');
+function getTotalMinutes() {
+  return sumBy(state.selectedCourses, 'durationMinutes') + sumBy(state.selectedOptions, 'addedMinutes');
+}
+
+function getTotalPrice() {
+  return sumBy(state.selectedCourses, 'price')
+    + state.selectedOptions.reduce((sum, option) => sum + effectivePrice(option.price, option.firstPrice), 0);
 }
 
 function updateSummary() {
-  const totalMinutes = sumBy(state.selectedCourses, 'durationMinutes');
-  const totalPrice = sumBy(state.selectedCourses, 'price') + sumBy(state.selectedOptions, 'price');
-
-  elements.totalDuration.textContent = formatDuration(totalMinutes);
-  elements.totalPrice.textContent = formatPrice(totalPrice);
+  elements.totalDuration.textContent = formatDuration(getTotalMinutes());
+  elements.totalPrice.textContent = formatPrice(getTotalPrice());
 
   const summaryParts = [];
   if (state.selectedCourses.length) {
@@ -1414,5 +1530,5 @@ function updateSummary() {
 
 bootstrap().catch(error => {
   console.error(error);
-  elements.introMessage.innerHTML = '<p>データ読み込みに失敗しました。JSONファイル構成をご確認ください。</p>';
+  elements.introMessage.innerHTML = '<p>データ読み込みに失敗しました。時間をおいて再度お試しください。</p>';
 });
