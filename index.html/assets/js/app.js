@@ -88,8 +88,8 @@ async function loadMaster() {
 
 async function bootstrap() {
   const [symptoms, messages, master] = await Promise.all([
-    loadJSON('./assets/data/symptoms.json'),
-    loadJSON('./assets/data/scenario_messages.json'),
+    loadJSON('./assets/symptoms.json'),
+    loadJSON('./assets/scenario_messages.json'),
     loadMaster(),
   ]);
 
