@@ -102,13 +102,20 @@ async function bootstrap() {
     messages,
   };
 
-  bindEvents();
   renderIntro();
   updateSummary();
 }
 
 function bindEvents() {
-  elements.startButton.addEventListener('click', () => goToStep('gender'));
+  elements.startButton.addEventListener('click', async () => {
+    if (!state.data) {
+      elements.startButton.disabled = true;
+      try { await bootstrapPromise; } catch (error) { /* bootstrap側でエラー表示 */ }
+      elements.startButton.disabled = false;
+      if (!state.data) return;
+    }
+    goToStep('gender');
+  });
   elements.backButton.addEventListener('click', goBack);
   elements.resetButtonTop.addEventListener('click', resetAll);
   elements.resetButtonBottom.addEventListener('click', resetAll);
@@ -473,7 +480,7 @@ function renderCourses() {
     : '';
 
   elements.stepPanel.innerHTML = `
-    <h2 class="step-title">おすすめコース（最大2つ）</h2>
+    <h2 class="step-title">おすすめコース</h2>
     <p class="step-subtitle">まずは本命候補を1つ選び、必要なら足りない部分を補う2つ目を追加できます。</p>
     ${selectedMarkup}
     ${companionMarkup}
@@ -1528,7 +1535,9 @@ function updateSummary() {
   elements.selectionSummary.textContent = summaryParts.join(' / ') || 'コースとオプションがここに表示されます';
 }
 
-bootstrap().catch(error => {
+bindEvents();
+renderIntro();
+const bootstrapPromise = bootstrap().catch(error => {
   console.error(error);
   elements.introMessage.innerHTML = '<p>データ読み込みに失敗しました。時間をおいて再度お試しください。</p>';
 });
