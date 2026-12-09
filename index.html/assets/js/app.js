@@ -241,7 +241,10 @@ function renderStep() {
   }
 
   if (state.step === 'confirm') {
-    elements.stepMessage.innerHTML = `<p>${messages.finalConfirm || 'ありがとうございます。最終確認です。'}</p><p>${messages.formGuide || '内容をご確認のうえ、予約ページへ進んでください。'}</p>`;
+    const finalMessage = isFirstTime()
+      ? (messages.finalConfirm || 'ありがとうございます。最終確認です。')
+      : (messages.finalConfirmRepeat || 'かなり絞れてきました。今の内容なら、満足度の高い組み合わせになっています。');
+    elements.stepMessage.innerHTML = `<p>${finalMessage}</p><p>${messages.formGuide || '内容をご確認のうえ、予約ページへ進んでください。'}</p>`;
     renderConfirm();
   }
 }
@@ -447,7 +450,7 @@ function renderCourses() {
           )
           .join('')}</div>
       </div>`
-    : '<div class="helper-box"><strong>まずは本命コースを1つ選択</strong><p>初回の方でも迷いにくいように、今の症状に対して相性が高い順で6件までに絞って表示しています。</p></div>';
+    : `<div class="helper-box"><strong>まずは本命コースを1つ選択</strong><p>${isFirstTime() ? '初回の方でも迷いにくいように、今の症状に対して相性が高い順で6件までに絞って表示しています。' : '今の症状に対して相性が高い順で、6件までに絞って表示しています。'}</p></div>`;
 
   const companionCandidates = selectedCourse ? getComplementaryCourseSuggestions(selectedCourse, 3) : [];
   const replacementCandidate = selectedCourse && state.selectedCourseBases.length === 1 ? getReplacementCourseSuggestion(selectedCourse) : null;
