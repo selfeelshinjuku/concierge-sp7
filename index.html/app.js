@@ -88,8 +88,8 @@ async function loadMaster() {
 
 async function bootstrap() {
   const [symptoms, messages, master] = await Promise.all([
-    loadJSON('./assets/data/symptoms.json'),
-    loadJSON('./assets/data/scenario_messages.json'),
+    loadJSON('./assets/symptoms.json'),
+    loadJSON('./assets/scenario_messages.json'),
     loadMaster(),
   ]);
 
@@ -102,13 +102,20 @@ async function bootstrap() {
     messages,
   };
 
-  bindEvents();
   renderIntro();
   updateSummary();
 }
 
 function bindEvents() {
-  elements.startButton.addEventListener('click', () => goToStep('gender'));
+  elements.startButton.addEventListener('click', async () => {
+    if (!state.data) {
+      elements.startButton.disabled = true;
+      try { await bootstrapPromise; } catch (error) { /* bootstrap側でエラー表示 */ }
+      elements.startButton.disabled = false;
+      if (!state.data) return;
+    }
+    goToStep('gender');
+  });
   elements.backButton.addEventListener('click', goBack);
   elements.resetButtonTop.addEventListener('click', resetAll);
   elements.resetButtonBottom.addEventListener('click', resetAll);
@@ -234,7 +241,10 @@ function renderStep() {
   }
 
   if (state.step === 'confirm') {
-    elements.stepMessage.innerHTML = `<p>${messages.finalConfirm || 'ありがとうございます。最終確認です。'}</p><p>${messages.formGuide || '内容をご確認のうえ、予約ページへ進んでください。'}</p>`;
+    const finalMessage = isFirstTime()
+      ? (messages.finalConfirm || 'ありがとうございます。最終確認です。')
+      : (messages.finalConfirmRepeat || 'かなり絞れてきました。今の内容なら、満足度の高い組み合わせになっています。');
+    elements.stepMessage.innerHTML = `<p>${finalMessage}</p><p>${messages.formGuide || '内容をご確認のうえ、予約ページへ進んでください。'}</p>`;
     renderConfirm();
   }
 }
@@ -440,7 +450,7 @@ function renderCourses() {
           )
           .join('')}</div>
       </div>`
-    : '<div class="helper-box"><strong>まずは本命コースを1つ選択</strong><p>初回の方でも迷いにくいように、今の症状に対して相性が高い順で6件までに絞って表示しています。</p></div>';
+    : `<div class="helper-box"><strong>まずは本命コースを1つ選択</strong><p>${isFirstTime() ? '初回の方でも迷いにくいように、今の症状に対して相性が高い順で6件までに絞って表示しています。' : '今の症状に対して相性が高い順で、6件までに絞って表示しています。'}</p></div>`;
 
   const companionCandidates = selectedCourse ? getComplementaryCourseSuggestions(selectedCourse, 3) : [];
   const replacementCandidate = selectedCourse && state.selectedCourseBases.length === 1 ? getReplacementCourseSuggestion(selectedCourse) : null;
@@ -473,7 +483,7 @@ function renderCourses() {
     : '';
 
   elements.stepPanel.innerHTML = `
-    <h2 class="step-title">おすすめコース（最大2つ）</h2>
+    <h2 class="step-title">おすすめコース</h2>
     <p class="step-subtitle">まずは本命候補を1つ選び、必要なら足りない部分を補う2つ目を追加できます。</p>
     ${selectedMarkup}
     ${companionMarkup}
@@ -1528,7 +1538,9 @@ function updateSummary() {
   elements.selectionSummary.textContent = summaryParts.join(' / ') || 'コースとオプションがここに表示されます';
 }
 
-bootstrap().catch(error => {
+bindEvents();
+renderIntro();
+const bootstrapPromise = bootstrap().catch(error => {
   console.error(error);
   elements.introMessage.innerHTML = '<p>データ読み込みに失敗しました。時間をおいて再度お試しください。</p>';
 });
