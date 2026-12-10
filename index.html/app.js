@@ -1,7 +1,7 @@
 import { formatDuration, formatPrice, sumBy, badgeClass } from './utils.js';
 import { pickRecommendedCourses, pickRecommendedOptions } from './recommendation.js';
 import { APP_CONFIG } from './config.js';
-import { buildItems, ngPairKey } from './master-adapter.js';
+import { buildItems, ngPairKey, isNgCategoryPair } from './master-adapter.js';
 import { FEATURE_EXTRA_TAGS } from './matching.js';
 
 const AGE_GROUPS = [
@@ -38,13 +38,10 @@ const state = {
   selectedCourseBases: [],
   selectedCourses: [],
   selectedOptions: [],
-  data: {
-    symptoms: [],
-    courses: [],
-    options: [],
-    ngPairKeys: new Set(),
-    messages: null,
-  },
+  // データ読み込みが完了するまでは null（未読み込み）。
+  // 空オブジェクトで初期化すると「読み込み済み」と誤判定し、
+  // データが無いままウィザードへ進めてしまうため、必ず null から始める。
+  data: null,
 };
 
 const elements = {
@@ -109,9 +106,11 @@ async function bootstrap() {
 function bindEvents() {
   elements.startButton.addEventListener('click', async () => {
     if (!state.data) {
+      // データ読み込み完了までは進めない。読み込み中なら完了を待ち、
+      // 失敗していたら（data が null のまま）ここで止まる。
       elements.startButton.disabled = true;
       try { await bootstrapPromise; } catch (error) { /* bootstrap側でエラー表示 */ }
-      elements.startButton.disabled = false;
+      elements.startButton.disabled = !state.data;
       if (!state.data) return;
     }
     goToStep('gender');
@@ -179,7 +178,7 @@ function scrollToWizardTop() {
 }
 
 function renderIntro() {
-  const messages = state.data.messages?.messages;
+  const messages = state.data?.messages?.messages;
   if (!messages) return;
   elements.introCard.classList.remove('hidden');
   elements.wizardSection.classList.add('hidden');
@@ -187,7 +186,7 @@ function renderIntro() {
 }
 
 function renderStep() {
-  const messages = state.data.messages?.messages || {};
+  const messages = state.data?.messages?.messages || {};
   elements.stepPanel.innerHTML = '';
 
   if (state.step === 'gender') {
@@ -844,8 +843,18 @@ function createChoiceCard({ title, meta, desc, note = '', badges = [], active = 
   return node;
 }
 
+// 名前指定の組み合わせNG（ngPairs）と同時NGカテゴリ（ngCategories）の複合判定。
+// yoyaku2 の isNgPair と同じ条件で「組み合わせできない」ペアを返す。
+function isNgPairBetween(courseA, courseB) {
+  if (!courseA || !courseB || courseA.id === courseB.id) return false;
+  if (state.data.ngPairKeys.has(ngPairKey(courseA.id, courseB.id))) return true;
+  return isNgCategoryPair(courseA, courseB);
+}
+
 function isNgWithSelected(courseId) {
-  return state.selectedCourseBases.some(course => state.data.ngPairKeys.has(ngPairKey(course.id, courseId)));
+  const target = state.data.courses.find(course => course.id === courseId);
+  if (!target) return false;
+  return state.selectedCourseBases.some(course => isNgPairBetween(course, target));
 }
 
 function toggleCourseSelection(course, forceAdd = false) {
@@ -1324,7 +1333,7 @@ function getComplementaryCourseSuggestions(baseCourse, limit = 2) {
   const missingSymptomIds = getMissingSymptomIds([baseCourse]);
   const rankedCourses = pickRecommendedCourses(state.data.courses, state.user, state.symptoms)
     .filter(course => course.id !== baseCourse.id)
-    .filter(course => !state.data.ngPairKeys.has(ngPairKey(baseCourse.id, course.id)))
+    .filter(course => !isNgPairBetween(baseCourse, course))
     .map(course => {
       const candidateTags = new Set(getItemFeatureTags(course));
       const newTags = [...candidateTags].filter(tag => !baseTags.has(tag));
@@ -1540,7 +1549,19 @@ function updateSummary() {
 
 bindEvents();
 renderIntro();
-const bootstrapPromise = bootstrap().catch(error => {
-  console.error(error);
-  elements.introMessage.innerHTML = '<p>データ読み込みに失敗しました。時間をおいて再度お試しください。</p>';
-});
+// 読み込みが終わるまでスタートボタンは押せないようにする。
+// 成功したら有効化し、失敗したらエラー文を表示したまま無効にしておく
+// （データが無いままウィザードへ進むことを防ぐ）。
+const startButtonLabel = elements.startButton.textContent;
+elements.startButton.disabled = true;
+elements.startButton.textContent = '読み込み中…';
+const bootstrapPromise = bootstrap()
+  .then(() => {
+    elements.startButton.disabled = false;
+    elements.startButton.textContent = startButtonLabel;
+  })
+  .catch(error => {
+    console.error(error);
+    elements.introMessage.innerHTML = '<p>データ読み込みに失敗しました。時間をおいて再度お試しください。</p>';
+    elements.startButton.textContent = '読み込みに失敗しました';
+  });
